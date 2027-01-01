@@ -6,6 +6,7 @@
 #include <TGUI/Backend/SFML-Graphics.hpp>
 
 #include "json.hpp"
+#include "ChoiceGroups.h"
 
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -140,6 +141,7 @@ void loadFile(const std::string& filename)
         throw std::runtime_error("Failed to open file: " + filename);
 
     file >> g_dialogueData;
+    ChoiceGroups::decode(g_dialogueData);
 
     auto tree = gui.get<tgui::TreeView>("DialogueTree");
     tree->removeAllItems();
@@ -159,7 +161,27 @@ void saveFile()
     if (chosen.empty()) return;
     fileName = chosen;
     std::ofstream file(fileName);
-    file << g_dialogueData.dump(4);
+    json output = g_dialogueData;
+    ChoiceGroups::encode(output);
+    file << output.dump(4);
+}
+
+std::string uniqueChildId(const json& parent, const std::string& baseId)
+{
+    std::string id = baseId;
+    int suffix = 0;
+    auto idExists = [&](const std::string& candidate) {
+        for (const char* key : { "texts", "choices" })
+        {
+            if (!parent.contains(key)) continue;
+            for (const auto& item : parent[key])
+                if (item.value("id", "") == candidate) return true;
+        }
+        return false;
+    };
+    while (idExists(id))
+        id = baseId + "_" + std::to_string(++suffix);
+    return id;
 }
 
 void onButtonPress(const std::string& idPrefix, const std::string& portrait, const std::string& text)
@@ -195,7 +217,7 @@ void onButtonPress(const std::string& idPrefix, const std::string& portrait, con
 
     std::string dialogueName = path[0].toStdString();
     int count = (int)(*parent)["texts"].size();
-    std::string id = dialogueName + "_" + idPrefix + "_" + std::to_string(count);
+    std::string id = uniqueChildId(*parent, dialogueName + "_" + idPrefix + "_" + std::to_string(count));
 
     json newNode = {
         {"id",      id},
@@ -204,10 +226,59 @@ void onButtonPress(const std::string& idPrefix, const std::string& portrait, con
     };
 
     (*parent)["texts"].push_back(newNode);
+    const int textIndex = static_cast<int>((*parent)["texts"].size()) - 1;
 
     parentPath.push_back(id);
     tree->addItem(parentPath);
+    tree->setItemIndexInParent(parentPath, textIndex);
     tree->selectItem(parentPath);
+}
+
+void moveSelectedItem(int direction)
+{
+    auto tree = gui.get<tgui::TreeView>("DialogueTree");
+    auto path = tree->getSelectedItem();
+    if (path.empty()) return;
+
+    json* items = nullptr;
+    if (path.size() == 1)
+    {
+        items = &g_dialogueData["dialogues"];
+    }
+    else
+    {
+        auto parentPath = path;
+        parentPath.pop_back();
+        json* parent = getJsonNodeFromPath(g_dialogueData, parentPath);
+        if (!parent) return;
+
+        for (const char* key : { "texts", "choices" })
+        {
+            if (!parent->contains(key)) continue;
+            for (const auto& item : (*parent)[key])
+            {
+                if (item.value("id", "") == path.back().toStdString())
+                {
+                    items = &(*parent)[key];
+                    break;
+                }
+            }
+            if (items) break;
+        }
+    }
+    if (!items) return;
+
+    for (int i = 0; i < static_cast<int>(items->size()); ++i)
+    {
+        if ((*items)[i].value("id", "") != path.back().toStdString()) continue;
+        const int next = i + direction;
+        if (next < 0 || next >= static_cast<int>(items->size())) return;
+        const int treeIndex = tree->getItemIndexInParent(path);
+        if (treeIndex < 0) return;
+        std::swap((*items)[i], (*items)[next]);
+        tree->setItemIndexInParent(path, treeIndex + direction);
+        return;
+    }
 }
 
 int main()
@@ -330,7 +401,7 @@ int main()
         if (path.empty()) return;
 
         std::string parentNodeType = determineNodeType(path);
-        if (parentNodeType != "Text") return;
+        if (parentNodeType != "Text" && parentNodeType != "Choice") return;
 
         json* parent = getJsonNodeFromPath(g_dialogueData, path);
         if (!parent) return;
@@ -338,7 +409,7 @@ int main()
         if (!parent->contains("choices"))
             (*parent)["choices"] = json::array();
 
-        std::string id = "CHOICE_" + std::to_string(std::rand() % 100000);
+        std::string id = uniqueChildId(*parent, "CHOICE_" + std::to_string(std::rand() % 100000));
 
         json newChoice = {
             {"id", id},
@@ -413,88 +484,11 @@ int main()
         });
 
     gui.get<tgui::Button>("MoveUpButton")->onPress([]() {
-        auto tree = gui.get<tgui::TreeView>("DialogueTree");
-        auto path = tree->getSelectedItem();
-        if (path.empty()) return;
-
-        int index = tree->getItemIndexInParent(path);
-        if (index <= 0) return;
-
-        // Move in tree
-        tree->setItemIndexInParent(path, index - 1);
-
-        // Mirror in JSON
-        if (path.size() == 1)
-        {
-            auto& arr = g_dialogueData["dialogues"];
-            if (index < (int)arr.size())
-                std::swap(arr[index], arr[index - 1]);
-        }
-        else
-        {
-            std::vector<tgui::String> parentPath = path;
-            parentPath.pop_back();
-            json* parent = getJsonNodeFromPath(g_dialogueData, parentPath);
-            if (!parent) return;
-
-            std::string id = path.back().toStdString();
-
-            for (const char* key : { "texts", "choices" })
-            {
-                if (!parent->contains(key)) continue;
-                auto& arr = (*parent)[key];
-                for (int i = 0; i < (int)arr.size(); i++)
-                {
-                    if (arr[i].value("id", "") == id && i > 0)
-                    {
-                        std::swap(arr[i], arr[i - 1]);
-                        break;
-                    }
-                }
-            }
-        }
+        moveSelectedItem(-1);
         });
 
     gui.get<tgui::Button>("MoveDownButton")->onPress([]() {
-        auto tree = gui.get<tgui::TreeView>("DialogueTree");
-        auto path = tree->getSelectedItem();
-        if (path.empty()) return;
-
-        int index = tree->getItemIndexInParent(path);
-
-        // Move in tree
-        tree->setItemIndexInParent(path, index + 1);
-
-        // Mirror in JSON
-        if (path.size() == 1)
-        {
-            auto& arr = g_dialogueData["dialogues"];
-            if (index + 1 < (int)arr.size())
-                std::swap(arr[index], arr[index + 1]);
-        }
-        else
-        {
-            std::vector<tgui::String> parentPath = path;
-            parentPath.pop_back();
-            json* parent = getJsonNodeFromPath(g_dialogueData, parentPath);
-            if (!parent) return;
-
-            std::string id = path.back().toStdString();
-
-            for (const char* key : { "texts", "choices" })
-            {
-                if (!parent->contains(key)) continue;
-                auto& arr = (*parent)[key];
-                for (int i = 0; i < (int)arr.size(); i++)
-                {
-                    if (arr[i].value("id", "") == id && i + 1 < (int)arr.size())
-                    {
-                        std::swap(arr[i], arr[i + 1]);
-                        break;
-                    }
-                }
-            }
-        }
+        moveSelectedItem(1);
         });
 
     // -----------------------------------------------------------------------
